@@ -1,4 +1,5 @@
 import {
+  NOTIFICATION_DELIVERY_ENQUEUE_STALE_SECONDS,
   NOTIFICATION_DELIVERY_MESSAGE_SIZE,
   NOTIFICATION_READY_SCHEDULE_CANDIDATE_LIMIT,
   NOTIFICATION_PUSH_DELIVERY_CANDIDATE_LIMIT,
@@ -117,6 +118,8 @@ export function createNotificationDeliveryService(deps: {
         failed_schedule_ids: [],
       };
       const messages: NotificationDeliveryMessage[] = [];
+      // 投入済みとして記録したID。Queue投入に失敗したら記録を戻し、次のCronで回収できるようにする。
+      const markedDeliveryIds: number[] = [];
 
       for (const [candidateIndex, candidate] of candidates.entries()) {
         const scheduleId = candidate.notification_schedule_id;
@@ -170,22 +173,36 @@ export function createNotificationDeliveryService(deps: {
                   (candidates.length - candidateIndex)
               )
             );
+            // 投入済みの行を次のCronが拾わないよう、Queue遅延と再配信を吸収する猶予を持たせる。
+            const enqueuedBefore = new Date(
+              now.getTime() - NOTIFICATION_DELIVERY_ENQUEUE_STALE_SECONDS * 1000
+            ).toISOString();
             let afterId = 0;
             let queued = false;
             for (let index = 0; index < available; index++) {
-              const deliveryIds =
+              const candidateIds =
                 await notificationDeliveryRepository.findPendingDeliveryIds(
                   [scheduleId],
                   NOTIFICATION_PUSH_DELIVERY_CANDIDATE_LIMIT,
                   options?.manualOnly,
-                  afterId
+                  afterId,
+                  enqueuedBefore
                 );
+              if (candidateIds.length === 0) break;
+              // 投入済みとして記録できた行だけを積み、Cronが同じ行を二重投入しないようにする。
+              const deliveryIds =
+                await notificationDeliveryRepository.markDeliveriesEnqueued(
+                  candidateIds,
+                  nowIso,
+                  enqueuedBefore
+                );
+              afterId = candidateIds[candidateIds.length - 1];
               if (deliveryIds.length === 0) break;
               messages.push({ notificationScheduleIds: [], deliveryIds });
+              markedDeliveryIds.push(...deliveryIds);
               queued = true;
-              afterId = deliveryIds[deliveryIds.length - 1];
               if (
-                deliveryIds.length < NOTIFICATION_PUSH_DELIVERY_CANDIDATE_LIMIT
+                candidateIds.length < NOTIFICATION_PUSH_DELIVERY_CANDIDATE_LIMIT
               )
                 break;
             }
@@ -210,14 +227,36 @@ export function createNotificationDeliveryService(deps: {
         }
       }
 
-      for (
-        let offset = 0;
-        offset < messages.length;
-        offset += QUEUE_DISPATCH_BATCH_SIZE
-      ) {
-        await notificationDeliveryQueue.enqueueMany(
-          messages.slice(offset, offset + QUEUE_DISPATCH_BATCH_SIZE)
-        );
+      try {
+        for (
+          let offset = 0;
+          offset < messages.length;
+          offset += QUEUE_DISPATCH_BATCH_SIZE
+        ) {
+          await notificationDeliveryQueue.enqueueMany(
+            messages.slice(offset, offset + QUEUE_DISPATCH_BATCH_SIZE)
+          );
+        }
+      } catch (error) {
+        // 投入できなかった行を次のCronで回収できるよう、投入済みの記録を戻す。
+        try {
+          await notificationDeliveryRepository.clearEnqueuedDeliveries(
+            markedDeliveryIds,
+            nowIso
+          );
+        } catch (revertError) {
+          console.error(
+            '[NOTIFICATION_DELIVERY] 投入済みの記録を戻せませんでした',
+            {
+              deliveryCount: markedDeliveryIds.length,
+              error:
+                revertError instanceof Error
+                  ? revertError.message
+                  : String(revertError),
+            }
+          );
+        }
+        throw error;
       }
       return result;
     },
