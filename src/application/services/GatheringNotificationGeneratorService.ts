@@ -39,9 +39,12 @@ export function createGatheringNotificationGeneratorService(
     let lastOutcome: 'created' | 'updated' | 'already_exists' | undefined;
 
     for (let attempt = 0; attempt < GENERATOR_SYNC_MAX_ATTEMPTS; attempt++) {
-      const gatheringTime =
-        await gatheringRepository.findGatheringTime(gatheringId);
-      if (gatheringTime === null) return 'not_found';
+      const gathering =
+        await gatheringRepository.findGatheringSummary(gatheringId);
+      if (gathering === null) return 'not_found';
+      const gatheringTime = gathering.gathering_time;
+      // 同じ場所名でも本文が壊れないよう、前後の空白だけ落とす。
+      const gatheringName = gathering.gathering_name.trim();
 
       if (!isValidEventDate(eventDate)) {
         console.warn(
@@ -49,7 +52,12 @@ export function createGatheringNotificationGeneratorService(
         );
         return 'skipped';
       }
-      const sourceHash = await createGatheringTimeSourceHash(gatheringTime);
+      // 集会名もHashに含め、名前の変更が次回の同期で通知へ反映されるようにする。
+      const sourceHash = await createGatheringSourceHash(
+        gatheringTime,
+        gatheringName
+      );
+      const label = gatheringName.length > 0 ? `${gatheringName}の` : '';
       const audiences: NotificationAudienceTarget[] = [
         { type: 'gathering', target_id: gatheringId },
       ];
@@ -59,9 +67,9 @@ export function createGatheringNotificationGeneratorService(
           created_by_user_id: null,
           scheduled_by_user_id: null,
           push_title: '集合時間のお知らせ',
-          push_body: `集合時間は${gatheringTime}です。`,
-          detail_title: '集合時間のお知らせ',
-          detail_body: `集合時間は${gatheringTime}です。`,
+          push_body: `${label}集合時間は${gatheringTime}です。`,
+          detail_title: `${label}集合時間のお知らせ`,
+          detail_body: `${label}集合時間は${gatheringTime}です。`,
           importance: DEFAULT_NOTIFICATION_IMPORTANCE,
           send_at: buildEventNotificationSendAt(eventDate, gatheringTime),
           audiences,
@@ -75,10 +83,13 @@ export function createGatheringNotificationGeneratorService(
         });
       lastOutcome = outcome.status;
 
-      const currentGatheringTime =
-        await gatheringRepository.findGatheringTime(gatheringId);
-      if (currentGatheringTime === null) return 'not_found';
-      if (currentGatheringTime === gatheringTime) {
+      const currentGathering =
+        await gatheringRepository.findGatheringSummary(gatheringId);
+      if (currentGathering === null) return 'not_found';
+      if (
+        currentGathering.gathering_time === gatheringTime &&
+        currentGathering.gathering_name.trim() === gatheringName
+      ) {
         await gatheringRepository.clearAutomaticScheduleHold(
           gatheringId,
           gatheringTime
@@ -126,12 +137,14 @@ export function createGatheringNotificationGeneratorService(
   };
 }
 
-/** Hash対象はgathering_timeのみ。ローカル時刻として扱い、UTC変換しない。 */
-export async function createGatheringTimeSourceHash(
-  gatheringTime: string | null
+/** Hash対象は集合時間と集会名。ローカル時刻として扱い、UTC変換しない。 */
+export async function createGatheringSourceHash(
+  gatheringTime: string | null,
+  gatheringGroupName: string
 ): Promise<string> {
   const normalizedTime = gatheringTime === null ? 'null' : gatheringTime.trim();
-  const input = `gathering-notification-generator:v1\ngathering_time=${normalizedTime}\n`;
+  const normalizedName = gatheringGroupName.trim();
+  const input = `gathering-notification-generator:v2\ngathering_time=${normalizedTime}\ngathering_group_name=${normalizedName}\n`;
   const digest = await crypto.subtle.digest(
     'SHA-256',
     new TextEncoder().encode(input)

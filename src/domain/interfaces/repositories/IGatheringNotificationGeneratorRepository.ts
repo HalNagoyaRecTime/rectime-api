@@ -1,5 +1,7 @@
 export interface IGatheringNotificationGeneratorRepository {
-  findGatheringTime(gatheringId: number): Promise<string | null>;
+  findGatheringSummary(
+    gatheringId: number
+  ): Promise<{ gathering_time: string; gathering_name: string } | null>;
   findConfiguredGatheringIds(): Promise<number[]>;
   holdAutomaticSchedules(gatheringId: number): Promise<void>;
   clearAutomaticScheduleHold(
