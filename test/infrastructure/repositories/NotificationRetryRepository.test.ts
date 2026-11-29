@@ -18,6 +18,7 @@ import {
   FCM_CONFIG_BLOCKED_REASON,
   FCM_CONFIG_RETRY_DELAY_SECONDS,
 } from '../../../src/domain/entities/NotificationRetryPolicy';
+import { NOTIFICATION_DELIVERY_MAX_CONCURRENT_FCM_REQUESTS } from '../../../src/domain/entities/NotificationDelivery';
 
 function harness(error?: unknown) {
   const sendNotificationToToken = vi.fn(async () => {
@@ -611,15 +612,17 @@ describe('配信所有権と再送Queueの回帰', () => {
   }, 60000);
 });
 
-it('FCM待機中の6件目をclaimせず、送信枠が空いてから取得する', async () => {
+it('FCM送信枠を超えるDeliveryはclaimせず、送信枠が空いてから取得する', async () => {
   await clearNotificationFixtures();
   const fixture = await createDeliveryFixture();
+  const concurrency = NOTIFICATION_DELIVERY_MAX_CONCURRENT_FCM_REQUESTS;
   const recipient = await env.DB.prepare(
     'SELECT notification_recipient_id FROM notification_push_deliveries WHERE notification_push_delivery_id = ?'
   )
     .bind(fixture.delivery.notification_push_delivery_id)
     .first<{ notification_recipient_id: number }>();
-  for (let i = 0; i < 5; i++) {
+  // fixtureの1件と合わせて、送信枠より1件多いDeliveryを用意する。
+  for (let i = 0; i < concurrency; i++) {
     const token = await env.DB.prepare(
       'INSERT INTO firebase_tokens (user_id, platform, fcm_token) VALUES (?, 1, ?) RETURNING firebase_token_id'
     )
@@ -656,7 +659,7 @@ it('FCM待機中の6件目をclaimせず、送信枠が空いてから取得す�
     fcmService: {
       sendNotificationToToken: async () => {
         calls++;
-        if (calls === 5) started();
+        if (calls === concurrency) started();
         await gate;
         return { success: true, messageId: 'sent' };
       },
@@ -674,5 +677,5 @@ it('FCM待機中の6件目をclaimせず、送信枠が空いてから取得す�
     release();
     await sending;
   }
-  expect(calls).toBe(6);
+  expect(calls).toBe(concurrency + 1);
 });

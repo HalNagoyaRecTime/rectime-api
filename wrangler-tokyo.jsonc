@@ -75,7 +75,7 @@
         "max_retries": 5,
         // Must stay below the 6-minute delivery lease in NotificationDelivery.ts.
         "retry_delay": 300,
-        "max_concurrency": 10,
+        // max_concurrency は未設定にして自動スケール（最大250）に任せる。
       },
     ],
   },
@@ -210,7 +210,7 @@
             "max_retries": 5,
             // Must stay below the 6-minute delivery lease in NotificationDelivery.ts.
             "retry_delay": 300,
-            "max_concurrency": 10,
+            // max_concurrency は未設定にして自動スケール（最大250）に任せる。
           },
         ],
       },

@@ -21,6 +21,20 @@ export interface NotificationDeliveryMessage {
 export const NOTIFICATION_READY_SCHEDULE_CANDIDATE_LIMIT = 100;
 export const NOTIFICATION_PUSH_DELIVERY_CANDIDATE_LIMIT = 300;
 
+/**
+ * 1つのQueueメッセージに載せるDelivery数。
+ * 小さくすると複数メッセージを並列処理でき、送信時間が短くなる。
+ * Worker設定の max_concurrency（自動スケール）と組で効果が出る。
+ */
+export const NOTIFICATION_DELIVERY_DELIVERIES_PER_MESSAGE = 50;
+
+/**
+ * 1つのWorkerが同時に送信するFCMリクエスト数。
+ * 上げるほど1メッセージあたりの送信が速くなるが、D1の書き込みと
+ * WorkerのCPU時間が律速になるため、実測しながら調整する。
+ */
+export const NOTIFICATION_DELIVERY_MAX_CONCURRENT_FCM_REQUESTS = 25;
+
 export interface NotificationDeliveryScheduleCandidate {
   notification_schedule_id: number;
   send_status: 'resolving' | 'sending';
