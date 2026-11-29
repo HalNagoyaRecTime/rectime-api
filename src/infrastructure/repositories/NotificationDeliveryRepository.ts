@@ -289,8 +289,19 @@ export function createNotificationDeliveryRepository(
       return result.meta.changes;
     },
 
-    async findPendingDeliveryIds(scheduleIds, limit, manualOnly, afterId = 0) {
+    async findPendingDeliveryIds(
+      scheduleIds,
+      limit,
+      manualOnly,
+      afterId = 0,
+      enqueuedBefore
+    ) {
       if (scheduleIds.length === 0) return [];
+      // 投入済みの行は、猶予を過ぎるまで候補から外し、毎分のCronによる二重投入を防ぐ。
+      const enqueueFilter =
+        enqueuedBefore === undefined
+          ? ''
+          : 'AND (d.enqueued_at IS NULL OR julianday(d.enqueued_at) <= julianday(?))';
       const rows = await db
         .prepare(
           `SELECT d.notification_push_delivery_id
@@ -301,13 +312,57 @@ export function createNotificationDeliveryRepository(
              AND s.send_status = 'sending'
              AND n.notification_type = 'notification_general' AND ${sourceAllowed('n', manualOnly)}
              AND d.firebase_token_id IS NOT NULL AND ${sendableRecipientSql('d')}
+             ${enqueueFilter}
              AND d.notification_push_delivery_id > ?
            ORDER BY d.notification_push_delivery_id
            LIMIT ?`
         )
-        .bind(...scheduleIds, afterId, limit)
+        .bind(
+          ...scheduleIds,
+          ...(enqueuedBefore === undefined ? [] : [enqueuedBefore]),
+          afterId,
+          limit
+        )
         .all<DeliveryIdRow>();
       return rows.results.map(row => row.notification_push_delivery_id);
+    },
+    async markDeliveriesEnqueued(deliveryIds, now, enqueuedBefore) {
+      const marked: number[] = [];
+      // D1のbind上限100個のうち、投入時刻と猶予の2個を使う。
+      for (let offset = 0; offset < deliveryIds.length; offset += 90) {
+        const chunk = deliveryIds.slice(offset, offset + 90);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const result = await db
+          .prepare(
+            `UPDATE notification_push_deliveries
+             SET enqueued_at = ?, updated_at = ?
+             WHERE notification_push_delivery_id IN (${placeholders})
+               AND status = 'pending'
+               AND (enqueued_at IS NULL OR julianday(enqueued_at) <= julianday(?))
+             RETURNING notification_push_delivery_id`
+          )
+          .bind(now, now, ...chunk, enqueuedBefore)
+          .all<DeliveryIdRow>();
+        marked.push(
+          ...result.results.map(row => row.notification_push_delivery_id)
+        );
+      }
+      return marked;
+    },
+    async clearEnqueuedDeliveries(deliveryIds, now) {
+      for (let offset = 0; offset < deliveryIds.length; offset += 99) {
+        const chunk = deliveryIds.slice(offset, offset + 99);
+        const placeholders = chunk.map(() => '?').join(', ');
+        await db
+          .prepare(
+            `UPDATE notification_push_deliveries
+             SET enqueued_at = NULL, updated_at = ?
+             WHERE notification_push_delivery_id IN (${placeholders})
+               AND status = 'pending'`
+          )
+          .bind(now, ...chunk)
+          .run();
+      }
     },
     async claimPendingDeliveries(deliveryIds, now, manualOnly) {
       return claimDeliveryIds(

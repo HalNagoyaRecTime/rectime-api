@@ -16,6 +16,7 @@ function createHarness(count: number) {
   );
   const sending = new Set<number>();
   const sent = new Set<number>();
+  const enqueuedAt = new Map<number, number>();
   const messages: NotificationDeliveryMessage[] = [];
   const enqueueMany = vi.fn(async (batch: NotificationDeliveryMessage[]) => {
     messages.push(...batch);
@@ -33,9 +34,36 @@ function createHarness(count: number) {
         _scheduleIds: number[],
         limit: number,
         _manualOnly?: boolean,
-        afterId = 0
-      ) => [...pending].filter(id => id > afterId).slice(0, limit)
+        afterId = 0,
+        enqueuedBefore?: string
+      ) => {
+        const before = enqueuedBefore ? Date.parse(enqueuedBefore) : undefined;
+        return [...pending]
+          .filter(id => id > afterId)
+          .filter(id => {
+            const at = enqueuedAt.get(id);
+            if (at === undefined) return true;
+            return before === undefined ? true : at <= before;
+          })
+          .slice(0, limit);
+      }
     ),
+    markDeliveriesEnqueued: vi.fn(
+      async (ids: number[], now: string, enqueuedBefore: string) => {
+        const nowMs = Date.parse(now);
+        const before = Date.parse(enqueuedBefore);
+        return ids.filter(id => {
+          if (!pending.has(id)) return false;
+          const at = enqueuedAt.get(id);
+          if (at !== undefined && at > before) return false;
+          enqueuedAt.set(id, nowMs);
+          return true;
+        });
+      }
+    ),
+    clearEnqueuedDeliveries: vi.fn(async (ids: number[]) => {
+      for (const id of ids) enqueuedAt.delete(id);
+    }),
     claimPendingDeliveries: vi.fn(async (ids: number[]) => {
       const claimed = ids.filter(id => pending.delete(id));
       for (const id of claimed) sending.add(id);
@@ -71,6 +99,7 @@ function createHarness(count: number) {
     pending,
     sending,
     sent,
+    enqueuedAt,
     messages,
     enqueueMany,
     completeScheduleIfDone,
@@ -166,5 +195,35 @@ describe('Delivery IDによる並列Queue配送', () => {
       Array.from({ length: 100 }, (_, index) => index + 1)
     );
     expect(h.enqueueMany).toHaveBeenCalledTimes(3);
+  });
+
+  it('送信が終わらない間に走る2分目・3分目のCronは同じ行を積み直さない', async () => {
+    const h = createHarness(1000);
+    await h.service.enqueueReadySchedules(NOW);
+    const firstMessageCount = h.messages.length;
+    expect(firstMessageCount).toBe(4);
+
+    // claimが進まないまま、次の分のCronが走る。
+    await h.service.enqueueReadySchedules(new Date(NOW.getTime() + 60_000));
+    await h.service.enqueueReadySchedules(new Date(NOW.getTime() + 120_000));
+
+    expect(h.messages).toHaveLength(firstMessageCount);
+    expect(h.enqueueMany).toHaveBeenCalledOnce();
+    const ids = h.messages.flatMap(message => message.deliveryIds ?? []);
+    expect(new Set(ids).size).toBe(1000);
+  });
+
+  it('猶予を過ぎても未claimの行は、Queue消失に備えて再投入する', async () => {
+    const h = createHarness(1000);
+    await h.service.enqueueReadySchedules(NOW);
+    const firstMessageCount = h.messages.length;
+
+    await h.service.enqueueReadySchedules(
+      new Date(NOW.getTime() + 5 * 60 * 1000 + 1_000)
+    );
+
+    expect(h.messages).toHaveLength(firstMessageCount * 2);
+    const ids = h.messages.map(message => message.deliveryIds?.length);
+    expect(ids).toEqual([300, 300, 300, 100, 300, 300, 300, 100]);
   });
 });

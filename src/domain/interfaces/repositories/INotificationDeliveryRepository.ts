@@ -21,8 +21,20 @@ export interface INotificationDeliveryRepository {
     scheduleIds: number[],
     limit: number,
     manualOnly?: boolean,
-    afterId?: number
+    afterId?: number,
+    enqueuedBefore?: string
   ): Promise<number[]>;
+  /**
+   * 未送信行を「Queueへ投入済み」として記録し、実際に記録できたIDだけ返す。
+   * 同時に走ったCronが同じ行を二重に積まないよう、遷移に成功した行だけを投入対象にする。
+   */
+  markDeliveriesEnqueued(
+    deliveryIds: number[],
+    now: string,
+    enqueuedBefore: string
+  ): Promise<number[]>;
+  /** Queueへ投入できなかった行の記録を戻し、次のCronで再投入できるようにする。 */
+  clearEnqueuedDeliveries(deliveryIds: number[], now: string): Promise<void>;
   claimPendingDeliveries(
     deliveryIds: number[],
     now: string,

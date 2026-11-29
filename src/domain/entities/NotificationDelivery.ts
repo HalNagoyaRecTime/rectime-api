@@ -5,6 +5,13 @@ export const NOTIFICATION_DELIVERY_CANDIDATE_LIMIT = 5000;
 export const NOTIFICATION_DELIVERY_RETRY_DELAY_SECONDS = 5 * 60;
 export const NOTIFICATION_DELIVERY_LEASE_TIMEOUT_MS = 6 * 60 * 1000;
 
+/**
+ * Queueへ投入済みの行を、次のCronが同じIDで再投入しないための猶予。
+ * 送信に2分以上かかると毎分のCronが残件を積み直していたため、投入時刻を記録して除外する。
+ * この時間を過ぎても未claimの行は、Queue側でメッセージが失われたものとして再投入する。
+ */
+export const NOTIFICATION_DELIVERY_ENQUEUE_STALE_SECONDS = 5 * 60;
+
 export interface NotificationDeliveryMessage {
   notificationScheduleIds: number[];
   retryDeliveryIds?: number[];

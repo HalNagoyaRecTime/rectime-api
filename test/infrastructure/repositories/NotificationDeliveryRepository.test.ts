@@ -503,11 +503,12 @@ describe('NotificationDeliveryRepository and Service', () => {
 
     await insertToken(fixture.recipientUserId, 'delivery-late-token', 2);
     const second = await service.enqueueReadySchedules(new Date(NOW));
-    expect(second.queued_schedule_ids).toEqual([fixture.scheduleId]);
+    // 投入済みの行は同じCronで積み直さない。
+    expect(second.queued_schedule_ids).toEqual([]);
     expect(
       (await deliveryRows(fixture.scheduleId)).map(row => row.firebase_token_id)
     ).toEqual([iosTokenId, androidTokenId]);
-    expect(messages).toHaveLength(2);
+    expect(messages).toHaveLength(1);
   });
 
   it('Deliveryを条件付きclaimし、pending/sending中はScheduleを完了しない', async () => {
@@ -760,5 +761,63 @@ describe('NotificationDeliveryRepository and Service', () => {
     await expect(
       claimPending(deliveryRepository, [fixture.scheduleId], NOW, 100)
     ).resolves.toEqual([]);
+  });
+
+  it('投入済みのDeliveryは猶予を過ぎるまでCronの候補から外れ、未claimなら再投入できる', async () => {
+    const fixture = await createSchedule();
+    await insertToken(fixture.recipientUserId, 'enqueue-marker-token', 1);
+    await resolve(fixture.scheduleId);
+    await deliveryRepository.prepareResolvedSchedule(fixture.scheduleId, NOW);
+
+    const candidateIds = await deliveryRepository.findPendingDeliveryIds(
+      [fixture.scheduleId],
+      100
+    );
+    expect(candidateIds).toHaveLength(1);
+
+    const enqueuedBefore = new Date(
+      Date.parse(NOW) - 5 * 60 * 1000
+    ).toISOString();
+    await expect(
+      deliveryRepository.markDeliveriesEnqueued(
+        candidateIds,
+        NOW,
+        enqueuedBefore
+      )
+    ).resolves.toEqual(candidateIds);
+
+    // 直後のCronは同じ行を積まない。
+    await expect(
+      deliveryRepository.findPendingDeliveryIds(
+        [fixture.scheduleId],
+        100,
+        undefined,
+        0,
+        enqueuedBefore
+      )
+    ).resolves.toEqual([]);
+
+    // 猶予を過ぎても未claimなら再投入する。
+    await expect(
+      deliveryRepository.findPendingDeliveryIds(
+        [fixture.scheduleId],
+        100,
+        undefined,
+        0,
+        new Date(Date.parse(NOW) + 1_000).toISOString()
+      )
+    ).resolves.toEqual(candidateIds);
+
+    // Queue投入に失敗したときは記録を戻し、即座に候補へ戻す。
+    await deliveryRepository.clearEnqueuedDeliveries(candidateIds, NOW);
+    await expect(
+      deliveryRepository.findPendingDeliveryIds(
+        [fixture.scheduleId],
+        100,
+        undefined,
+        0,
+        enqueuedBefore
+      )
+    ).resolves.toEqual(candidateIds);
   });
 });
