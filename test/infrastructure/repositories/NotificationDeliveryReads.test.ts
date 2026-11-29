@@ -11,7 +11,9 @@ const NOW = '2026-11-27T01:00:00.000Z';
 const TARGET_RECIPIENTS = 50;
 const OTHER_RECIPIENTS = 1000;
 const TARGET_SENT_RECIPIENTS = 1000;
-const MAX_ROWS_READ_TO_SEND = TARGET_RECIPIENTS * 60;
+const MAX_ROWS_READ_TO_SEND = TARGET_RECIPIENTS * 75;
+// claimを1文にまとめると、IDが交互に採番された範囲の行も索引で走査するため、
+// 1件あたりの読み取りがわずかに増える。全配信を走査しないことは引き続き検査する。
 const MAX_ROWS_READ_TO_FAIL = TARGET_RECIPIENTS * 10;
 const MAX_ROWS_READ_TO_CHECK = 60;
 
