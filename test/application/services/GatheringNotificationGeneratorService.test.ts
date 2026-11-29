@@ -1,25 +1,38 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   createGatheringNotificationGeneratorService,
-  createGatheringTimeSourceHash,
+  createGatheringSourceHash,
 } from '../../../src/application/services/GatheringNotificationGeneratorService';
 import type { INotificationCreationRepository } from '../../../src/domain/interfaces/repositories/INotificationCreationRepository';
 import type { IGatheringNotificationGeneratorRepository } from '../../../src/domain/interfaces/repositories/IGatheringNotificationGeneratorRepository';
 import { buildEventNotificationSendAt } from '../../../src/lib/eventDate';
 
+function summary(gatheringTime: string, gatheringName: string) {
+  return {
+    gathering_time: gatheringTime,
+    gathering_name: gatheringName,
+  };
+}
+
 describe('GatheringNotificationGeneratorService', () => {
-  it('同じ集合時間は同じHashになり、正規化後の時刻変更でHashが変わる', async () => {
-    await expect(createGatheringTimeSourceHash('10:45')).resolves.toBe(
-      await createGatheringTimeSourceHash(' 10:45 ')
+  it('同じ集合時間と集会名は同じHashになり、正規化後の変更でHashが変わる', async () => {
+    await expect(createGatheringSourceHash('10:45', 'A会場')).resolves.toBe(
+      await createGatheringSourceHash(' 10:45 ', ' A会場 ')
     );
-    await expect(createGatheringTimeSourceHash('10:45')).resolves.not.toBe(
-      await createGatheringTimeSourceHash('10:46')
+    await expect(createGatheringSourceHash('10:45', 'A会場')).resolves.not.toBe(
+      await createGatheringSourceHash('10:46', 'A会場')
+    );
+  });
+
+  it('集会名が変わるとHashが変わり、次回の同期で更新できる', async () => {
+    await expect(createGatheringSourceHash('10:45', 'A会場')).resolves.not.toBe(
+      await createGatheringSourceHash('10:45', 'B会場')
     );
   });
 
   it('nullと時刻を異なるHashとして扱う', async () => {
-    await expect(createGatheringTimeSourceHash(null)).resolves.not.toBe(
-      await createGatheringTimeSourceHash('')
+    await expect(createGatheringSourceHash(null, 'A会場')).resolves.not.toBe(
+      await createGatheringSourceHash('', 'A会場')
     );
   });
 
@@ -32,11 +45,13 @@ describe('GatheringNotificationGeneratorService', () => {
     );
   });
 
-  it('現在の集合時間からAudience付きのautomatic通知を作る', async () => {
+  it('現在の集合時間と集会名からAudience付きのautomatic通知を作る', async () => {
     const gatheringRepository: IGatheringNotificationGeneratorRepository = {
       holdAutomaticSchedules: vi.fn(),
       clearAutomaticScheduleHold: vi.fn(),
-      findGatheringTime: vi.fn().mockResolvedValue('10:45'),
+      findGatheringSummary: vi
+        .fn()
+        .mockResolvedValue(summary('10:45', 'A会場')),
       findConfiguredGatheringIds: vi.fn().mockResolvedValue([51]),
     };
     const notificationCreationRepository: INotificationCreationRepository = {
@@ -60,26 +75,59 @@ describe('GatheringNotificationGeneratorService', () => {
       created_by_user_id: null,
       scheduled_by_user_id: null,
       push_title: '集合時間のお知らせ',
-      push_body: '集合時間は10:45です。',
-      detail_title: '集合時間のお知らせ',
-      detail_body: '集合時間は10:45です。',
+      push_body: 'A会場の集合時間は10:45です。',
+      detail_title: 'A会場の集合時間のお知らせ',
+      detail_body: 'A会場の集合時間は10:45です。',
       importance: 'normal',
       send_at: '2026-11-07T01:30:00.000Z',
       audiences: [{ type: 'gathering', target_id: 51 }],
       source: {
         type: 'gathering',
         id: 51,
-        hash: await createGatheringTimeSourceHash('10:45'),
+        hash: await createGatheringSourceHash('10:45', 'A会場'),
       },
       now: '2026-11-08T01:00:00.000Z',
     });
+  });
+
+  it('集会名が空でも時刻だけの文言で通知を作る', async () => {
+    const gatheringRepository: IGatheringNotificationGeneratorRepository = {
+      holdAutomaticSchedules: vi.fn(),
+      clearAutomaticScheduleHold: vi.fn(),
+      findGatheringSummary: vi.fn().mockResolvedValue(summary('10:45', '  ')),
+      findConfiguredGatheringIds: vi.fn().mockResolvedValue([51]),
+    };
+    const notificationCreationRepository: INotificationCreationRepository = {
+      create: vi.fn(),
+      createOrUpdateAutomatic: vi.fn().mockResolvedValue({
+        status: 'created',
+        result: { notification_id: 12, notification_schedule_id: 34 },
+      }),
+    };
+    const service = createGatheringNotificationGeneratorService(
+      gatheringRepository,
+      notificationCreationRepository,
+      '2026-11-07'
+    );
+
+    await expect(service.generate(51)).resolves.toBe('created');
+    expect(
+      notificationCreationRepository.createOrUpdateAutomatic
+    ).toHaveBeenCalledWith(
+      expect.objectContaining({
+        push_body: '集合時間は10:45です。',
+        detail_title: '集合時間のお知らせ',
+      })
+    );
   });
 
   it('同一Hashの一意制約競合は既生成として返す', async () => {
     const gatheringRepository: IGatheringNotificationGeneratorRepository = {
       holdAutomaticSchedules: vi.fn(),
       clearAutomaticScheduleHold: vi.fn(),
-      findGatheringTime: vi.fn().mockResolvedValue('10:45'),
+      findGatheringSummary: vi
+        .fn()
+        .mockResolvedValue(summary('10:45', 'A会場')),
       findConfiguredGatheringIds: vi.fn().mockResolvedValue([51]),
     };
     const notificationCreationRepository: INotificationCreationRepository = {
@@ -97,12 +145,12 @@ describe('GatheringNotificationGeneratorService', () => {
     await expect(service.generate(51)).resolves.toBe('already_exists');
   });
 
-  it('集合時間だけの編集でHashを変え、Gathering source IDは維持する', async () => {
-    let gatheringTime = '10:45';
+  it('集合時間と集会名の編集でHashを変え、Gathering source IDは維持する', async () => {
+    let current = summary('10:45', 'A会場');
     const gatheringRepository: IGatheringNotificationGeneratorRepository = {
       holdAutomaticSchedules: vi.fn(),
       clearAutomaticScheduleHold: vi.fn(),
-      findGatheringTime: vi.fn(async () => gatheringTime),
+      findGatheringSummary: vi.fn(async () => current),
       findConfiguredGatheringIds: vi.fn().mockResolvedValue([51]),
     };
     let currentHash: string | null = null;
@@ -129,32 +177,38 @@ describe('GatheringNotificationGeneratorService', () => {
 
     await expect(service.generate(51)).resolves.toBe('created');
     await expect(service.generate(51)).resolves.toBe('already_exists');
-    gatheringTime = '10:46';
+    current = summary('10:46', 'A会場');
+    await expect(service.generate(51)).resolves.toBe('updated');
+    current = summary('10:46', 'B会場');
     await expect(service.generate(51)).resolves.toBe('updated');
 
     const commands = vi.mocked(
       notificationCreationRepository.createOrUpdateAutomatic
     ).mock.calls;
     expect(commands.map(([command]) => command.source?.id)).toEqual([
-      51, 51, 51,
+      51, 51, 51, 51,
     ]);
     expect(commands.map(([command]) => command.source?.hash)).toEqual([
-      await createGatheringTimeSourceHash('10:45'),
-      await createGatheringTimeSourceHash('10:45'),
-      await createGatheringTimeSourceHash('10:46'),
+      await createGatheringSourceHash('10:45', 'A会場'),
+      await createGatheringSourceHash('10:45', 'A会場'),
+      await createGatheringSourceHash('10:46', 'A会場'),
+      await createGatheringSourceHash('10:46', 'B会場'),
     ]);
+    expect(commands[3][0]).toMatchObject({
+      push_body: 'B会場の集合時間は10:46です。',
+    });
   });
 
   it('処理中に集合時間が変わった場合は最新値へ再同期する', async () => {
     const gatheringRepository: IGatheringNotificationGeneratorRepository = {
       holdAutomaticSchedules: vi.fn(),
       clearAutomaticScheduleHold: vi.fn(),
-      findGatheringTime: vi
+      findGatheringSummary: vi
         .fn()
-        .mockResolvedValueOnce('10:45')
-        .mockResolvedValueOnce('11:00')
-        .mockResolvedValueOnce('11:00')
-        .mockResolvedValueOnce('11:00'),
+        .mockResolvedValueOnce(summary('10:45', 'A会場'))
+        .mockResolvedValueOnce(summary('11:00', 'A会場'))
+        .mockResolvedValueOnce(summary('11:00', 'A会場'))
+        .mockResolvedValueOnce(summary('11:00', 'A会場')),
       findConfiguredGatheringIds: vi.fn().mockResolvedValue([51]),
     };
     const notificationCreationRepository: INotificationCreationRepository = {
@@ -184,25 +238,25 @@ describe('GatheringNotificationGeneratorService', () => {
     ).mock.calls;
     expect(commands).toHaveLength(2);
     expect(commands[0][0]).toMatchObject({
-      push_body: '集合時間は10:45です。',
+      push_body: 'A会場の集合時間は10:45です。',
       send_at: '2026-11-07T01:30:00.000Z',
     });
     expect(commands[1][0]).toMatchObject({
-      push_body: '集合時間は11:00です。',
+      push_body: 'A会場の集合時間は11:00です。',
       send_at: '2026-11-07T01:45:00.000Z',
     });
   });
 
   it('定期再同期は全Gatheringを処理し、一時失敗を次回実行で回復する', async () => {
-    const gatheringTimes = new Map([
-      [51, '10:45'],
-      [52, '11:00'],
+    const gatherings = new Map([
+      [51, summary('10:45', 'A会場')],
+      [52, summary('11:00', 'B会場')],
     ]);
     const gatheringRepository: IGatheringNotificationGeneratorRepository = {
       holdAutomaticSchedules: vi.fn(),
       clearAutomaticScheduleHold: vi.fn(),
-      findGatheringTime: vi.fn(async gatheringId => {
-        return gatheringTimes.get(gatheringId) ?? null;
+      findGatheringSummary: vi.fn(async gatheringId => {
+        return gatherings.get(gatheringId) ?? null;
       }),
       findConfiguredGatheringIds: vi.fn().mockResolvedValue([51, 52]),
     };
@@ -250,7 +304,7 @@ describe('GatheringNotificationGeneratorService', () => {
     const gatheringRepository: IGatheringNotificationGeneratorRepository = {
       holdAutomaticSchedules: vi.fn(),
       clearAutomaticScheduleHold: vi.fn(),
-      findGatheringTime: vi.fn().mockResolvedValue(null),
+      findGatheringSummary: vi.fn().mockResolvedValue(null),
       findConfiguredGatheringIds: vi.fn().mockResolvedValue([]),
     };
     const notificationCreationRepository: INotificationCreationRepository = {
@@ -270,7 +324,9 @@ describe('GatheringNotificationGeneratorService', () => {
     const gatheringRepository: IGatheringNotificationGeneratorRepository = {
       holdAutomaticSchedules: vi.fn(),
       clearAutomaticScheduleHold: vi.fn(),
-      findGatheringTime: vi.fn().mockResolvedValue('10:45'),
+      findGatheringSummary: vi
+        .fn()
+        .mockResolvedValue(summary('10:45', 'A会場')),
       findConfiguredGatheringIds: vi.fn().mockResolvedValue([51]),
     };
     const notificationCreationRepository: INotificationCreationRepository = {

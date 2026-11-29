@@ -49,12 +49,19 @@ export function createGatheringNotificationGeneratorRepository(
         .bind(AUTOMATIC_SYNC_PENDING_REASON, gatheringId, expectedGatheringTime)
         .run();
     },
-    async findGatheringTime(gatheringId) {
+    async findGatheringSummary(gatheringId) {
       const row = await db
-        .prepare('SELECT gathering_time FROM gatherings WHERE gathering_id = ?')
+        .prepare(
+          `SELECT g.gathering_time,
+                  COALESCE(gs.gathering_spot_name, '') AS gathering_name
+           FROM gatherings g
+           LEFT JOIN gathering_spots gs
+             ON gs.gathering_spot_id = g.gathering_spot_id
+           WHERE g.gathering_id = ?`
+        )
         .bind(gatheringId)
-        .first<{ gathering_time: string }>();
-      return row?.gathering_time ?? null;
+        .first<{ gathering_time: string; gathering_name: string }>();
+      return row ?? null;
     },
 
     async findConfiguredGatheringIds() {
