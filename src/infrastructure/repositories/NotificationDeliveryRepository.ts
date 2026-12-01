@@ -1,5 +1,8 @@
 import { sendableRecipientSql } from './notificationDeliveryEligibility';
-import type { D1Database } from '@cloudflare/workers-types';
+import type {
+  D1Database,
+  D1PreparedStatement,
+} from '@cloudflare/workers-types';
 import type {
   ClaimedNotificationPushDelivery,
   NotificationDeliveryWrite,
@@ -660,8 +663,16 @@ async function claimDeliveryIds(
   sourceAllowed: string
 ): Promise<ClaimedNotificationPushDelivery[]> {
   if (deliveryIds.length === 0) return [];
-  const claimed = await db.batch(
-    deliveryIds.map(deliveryId =>
+  // 1件ずつのUPDATEを並べるとステートメント数が件数分になるため、複数件を1文でまとめて遷移させる。
+  // D1のbind上限100個から固定6個を引いた範囲で分割し、1回のbatchにまとめる。
+  const statements: D1PreparedStatement[] = [];
+  for (let offset = 0; offset < deliveryIds.length; offset += 80) {
+    const chunk = deliveryIds.slice(offset, offset + 80);
+    // IN句はID範囲のスキャンになり、間に挟まる他予約の行まで読むため、等値のORでindexを引く。
+    const idCondition = chunk
+      .map(() => 'notification_push_delivery_id = ?')
+      .join(' OR ');
+    statements.push(
       db
         .prepare(
           `UPDATE notification_push_deliveries
@@ -671,7 +682,7 @@ async function claimDeliveryIds(
                    attempt_count = CASE WHEN failed_reason = ? THEN 1 ELSE attempt_count + 1 END,
                    next_retry_at = NULL, failed_reason = NULL,
                    updated_at = ?
-               WHERE notification_push_delivery_id = ?
+               WHERE (${idCondition})
                  AND ${eligible}
                  AND firebase_token_id IS NOT NULL AND ${sendableRecipientSql('notification_push_deliveries')}
                  AND EXISTS (
@@ -693,11 +704,12 @@ async function claimDeliveryIds(
           now,
           FCM_CONFIG_BLOCKED_REASON,
           now,
-          deliveryId,
+          ...chunk,
           ...eligibilityBindings
         )
-    )
-  );
+    );
+  }
+  const claimed = await db.batch(statements);
   const claimedIds = claimed.flatMap(result =>
     result.results.map(
       row => (row as DeliveryIdRow).notification_push_delivery_id

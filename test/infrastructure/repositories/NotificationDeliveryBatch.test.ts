@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { env } from 'cloudflare:workers';
+import type { D1Database } from '@cloudflare/workers-types';
 import { createNotificationRetryService } from '../../../src/application/services/NotificationRetryService';
+import { createNotificationDeliveryRepository } from '../../../src/infrastructure/repositories/NotificationDeliveryRepository';
 import { FcmRequestError } from '../../../src/application/services/IFcmService';
 import type {
   ClaimedNotificationPushDelivery,
@@ -52,6 +54,51 @@ describe('Push DeliveryのD1バッチ処理', () => {
     expect(saveClaimedDeliveryResults).toHaveBeenCalledOnce();
     expect(saveClaimedDeliveryResults.mock.calls[0][0]).toHaveLength(5);
     expect(sendNotificationToToken).toHaveBeenCalledTimes(5);
+  });
+
+  it('まとめた保存に失敗したら1件ずつ保存し、送信済みの行を取りこぼさない', async () => {
+    const prepared = {
+      bind: vi.fn(function (this: unknown) {
+        return this;
+      }),
+    };
+    const batch = vi
+      .fn()
+      // まとめた保存は失敗する。
+      .mockRejectedValueOnce(new Error('batch failed'))
+      // 1件ずつの保存は成功する。
+      .mockImplementation(async (statements: unknown[]) =>
+        statements.map(() => ({ results: [], meta: { changes: 1 } }))
+      );
+    const db = {
+      prepare: vi.fn(() => prepared),
+      batch,
+    } as unknown as D1Database;
+    const repo = createNotificationDeliveryRepository(db);
+    const writes: NotificationDeliveryWrite[] = [
+      {
+        deliveryId: 1,
+        attemptCount: 1,
+        now: NOW.toISOString(),
+        kind: 'sent',
+        messageId: 'a',
+      },
+      {
+        deliveryId: 2,
+        attemptCount: 1,
+        now: NOW.toISOString(),
+        kind: 'sent',
+        messageId: 'b',
+      },
+    ];
+
+    // 失敗した行を送信済みにしないため、保存できた行の結果を返す。
+    expect(await repo.saveClaimedDeliveryResults(writes)).toEqual([
+      'sent',
+      'sent',
+    ]);
+    // まとめ(1回) + 1件ずつ(2回)
+    expect(batch).toHaveBeenCalledTimes(3);
   });
 
   it('実D1でFCM送信結果を保存する', async () => {
