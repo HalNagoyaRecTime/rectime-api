@@ -1,5 +1,7 @@
 import {
+  NOTIFICATION_DELIVERY_DELIVERIES_PER_MESSAGE,
   NOTIFICATION_DELIVERY_ENQUEUE_STALE_SECONDS,
+  NOTIFICATION_DELIVERY_MAX_CONCURRENT_FCM_REQUESTS,
   NOTIFICATION_DELIVERY_MESSAGE_SIZE,
   NOTIFICATION_READY_SCHEDULE_CANDIDATE_LIMIT,
   NOTIFICATION_PUSH_DELIVERY_CANDIDATE_LIMIT,
@@ -14,13 +16,17 @@ import type { INotificationDeliveryQueue } from '../../domain/interfaces/queues/
 import type { IFcmService } from './IFcmService';
 import type { INotificationDeliveryService } from './INotificationDeliveryService';
 
-const MAX_CONCURRENT_FCM_REQUESTS = 5;
-const MAX_MESSAGES_PER_SCHEDULE_PER_CRON = 40;
-const MAX_MESSAGES_PER_CRON = 100;
-// Delivery IDのペイロードが256KBのsendBatch上限に触れないよう分割する。
-const QUEUE_DISPATCH_BATCH_SIZE = 40;
 const TOKEN_REMOVED_BEFORE_DELIVERY_REASON =
   'Firebase token was removed before delivery';
+// 1通知あたり1回のCronで積むメッセージ上限。
+// 100メッセージ × 50件 = 5,000人までを1回のCronで投入できる。
+// 2,251人 ÷ 50件 = 46メッセージなので、通常の規模は1回で収まる。
+const MAX_MESSAGES_PER_SCHEDULE_PER_CRON = 100;
+// 複数通知を合わせた1回のCronのメッセージ上限。
+// 500メッセージ × 50件 = 25,000人ぶん。超過分は次のCronで回収する。
+const MAX_MESSAGES_PER_CRON = 500;
+// Delivery IDのペイロードが256KBのsendBatch上限に触れないよう分割する。
+const QUEUE_DISPATCH_BATCH_SIZE = 40;
 
 export function createNotificationDeliveryService(deps: {
   notificationRetryService?: INotificationRetryService;
@@ -57,12 +63,15 @@ export function createNotificationDeliveryService(deps: {
     for (
       let offset = 0;
       offset < deliveryIds.length;
-      offset += MAX_CONCURRENT_FCM_REQUESTS
+      offset += NOTIFICATION_DELIVERY_MAX_CONCURRENT_FCM_REQUESTS
     ) {
       const current = clock();
       const deliveries =
         await notificationDeliveryRepository.claimPendingDeliveries(
-          deliveryIds.slice(offset, offset + MAX_CONCURRENT_FCM_REQUESTS),
+          deliveryIds.slice(
+            offset,
+            offset + NOTIFICATION_DELIVERY_MAX_CONCURRENT_FCM_REQUESTS
+          ),
           current.toISOString(),
           manualOnly
         );
@@ -183,7 +192,7 @@ export function createNotificationDeliveryService(deps: {
               const candidateIds =
                 await notificationDeliveryRepository.findPendingDeliveryIds(
                   [scheduleId],
-                  NOTIFICATION_PUSH_DELIVERY_CANDIDATE_LIMIT,
+                  NOTIFICATION_DELIVERY_DELIVERIES_PER_MESSAGE,
                   options?.manualOnly,
                   afterId,
                   enqueuedBefore
@@ -202,7 +211,8 @@ export function createNotificationDeliveryService(deps: {
               markedDeliveryIds.push(...deliveryIds);
               queued = true;
               if (
-                candidateIds.length < NOTIFICATION_PUSH_DELIVERY_CANDIDATE_LIMIT
+                candidateIds.length <
+                NOTIFICATION_DELIVERY_DELIVERIES_PER_MESSAGE
               )
                 break;
             }

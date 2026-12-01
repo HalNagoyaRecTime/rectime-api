@@ -107,13 +107,13 @@ function createHarness(count: number) {
 }
 
 describe('Delivery IDによる並列Queue配送', () => {
-  it('1,000件を300・300・300・100件へ分割して1回のCronで投入する', async () => {
+  it('1,000件を50件ずつ20メッセージへ分割して1回のCronで投入する', async () => {
     const h = createHarness(1000);
     const result = await h.service.enqueueReadySchedules(NOW);
     expect(result.queued_schedule_ids).toEqual([1]);
-    expect(h.messages.map(message => message.deliveryIds?.length)).toEqual([
-      300, 300, 300, 100,
-    ]);
+    expect(h.messages.map(message => message.deliveryIds?.length)).toEqual(
+      Array.from({ length: 20 }, () => 50)
+    );
     expect(
       h.messages.every(message => message.notificationScheduleIds.length === 0)
     ).toBe(true);
@@ -123,14 +123,16 @@ describe('Delivery IDによる並列Queue配送', () => {
     expect(h.enqueueMany).toHaveBeenCalledOnce();
   });
 
-  it('1万件でも34個のメッセージを1回のCronで投入する', async () => {
+  it('1回のCronのメッセージ上限を超える件数は、次のCronで回収する', async () => {
     const h = createHarness(10_000);
     await h.service.enqueueReadySchedules(NOW);
-    expect(h.messages).toHaveLength(34);
+    // 1メッセージ50件 × 上限100メッセージ = 5,000件までを1回で積む。
+    expect(h.messages).toHaveLength(100);
     expect(
       h.messages.flatMap(message => message.deliveryIds ?? [])
-    ).toHaveLength(10_000);
-    expect(h.enqueueMany).toHaveBeenCalledOnce();
+    ).toHaveLength(5_000);
+    // sendBatchは40メッセージ単位なので100メッセージは3回に分かれる。
+    expect(h.enqueueMany).toHaveBeenCalledTimes(3);
   });
 
   it('並列処理とメッセージ重複でも各Deliveryを一度だけclaimする', async () => {
@@ -158,7 +160,7 @@ describe('Delivery IDによる並列Queue配送', () => {
     await h.service.enqueueReadySchedules(NOW);
     expect(h.enqueueMany).toHaveBeenCalledTimes(2);
     expect(h.messages.map(message => message.deliveryIds?.length)).toEqual([
-      300, 1,
+      50, 50, 50, 50, 50, 50, 1,
     ]);
   });
 
@@ -201,7 +203,7 @@ describe('Delivery IDによる並列Queue配送', () => {
     const h = createHarness(1000);
     await h.service.enqueueReadySchedules(NOW);
     const firstMessageCount = h.messages.length;
-    expect(firstMessageCount).toBe(4);
+    expect(firstMessageCount).toBe(20);
 
     // claimが進まないまま、次の分のCronが走る。
     await h.service.enqueueReadySchedules(new Date(NOW.getTime() + 60_000));
@@ -224,6 +226,9 @@ describe('Delivery IDによる並列Queue配送', () => {
 
     expect(h.messages).toHaveLength(firstMessageCount * 2);
     const ids = h.messages.map(message => message.deliveryIds?.length);
-    expect(ids).toEqual([300, 300, 300, 100, 300, 300, 300, 100]);
+    expect(ids).toEqual([
+      ...Array.from({ length: 20 }, () => 50),
+      ...Array.from({ length: 20 }, () => 50),
+    ]);
   });
 });
