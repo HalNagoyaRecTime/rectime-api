@@ -9,8 +9,8 @@ import {
   type NotificationDeliveryProcessingResult,
 } from '../../domain/entities/NotificationDelivery';
 import {
+  NOTIFICATION_DELIVERY_MAX_DELIVERIES_PER_SCHEDULE_PER_CRON,
   NOTIFICATION_DELIVERY_MAX_MESSAGES_PER_CRON,
-  NOTIFICATION_DELIVERY_MAX_MESSAGES_PER_SCHEDULE_PER_CRON,
   NOTIFICATION_DELIVERY_QUEUE_DISPATCH_BATCH_SIZE,
 } from '../../domain/entities/NotificationDeliveryPolicy';
 import { createNotificationRetryService } from './NotificationRetryService';
@@ -126,7 +126,9 @@ export function createNotificationDeliveryService(deps: {
       // 投入済みとして記録したID。Queue投入に失敗したら記録を戻し、次のCronで回収できるようにする。
       const markedDeliveryIds: number[] = [];
 
-      for (const [candidateIndex, candidate] of candidates.entries()) {
+      // ① 通知ごとに準備する。対象者の確定と、送るものが無い通知の完了は通知単位でしかできない。
+      const deliverableScheduleIds: number[] = [];
+      for (const candidate of candidates) {
         const scheduleId = candidate.notification_schedule_id;
         try {
           if (candidate.send_status === 'resolving') {
@@ -169,51 +171,7 @@ export function createNotificationDeliveryService(deps: {
               scheduleId
             )
           ) {
-            // 順序付きIDカーソルで漏れ・重複のない分割メッセージを作成する。
-            // CronのD1負荷を抑え、投入しきれない残件は次のCronで回収する。
-            const available = Math.min(
-              NOTIFICATION_DELIVERY_MAX_MESSAGES_PER_SCHEDULE_PER_CRON,
-              Math.floor(
-                (NOTIFICATION_DELIVERY_MAX_MESSAGES_PER_CRON -
-                  messages.length) /
-                  (candidates.length - candidateIndex)
-              )
-            );
-            // 投入済みの行を次のCronが拾わないよう、Queue遅延と再配信を吸収する猶予を持たせる。
-            const enqueuedBefore = new Date(
-              now.getTime() - NOTIFICATION_DELIVERY_ENQUEUE_STALE_SECONDS * 1000
-            ).toISOString();
-            let afterId = 0;
-            let queued = false;
-            for (let index = 0; index < available; index++) {
-              const candidateIds =
-                await notificationDeliveryRepository.findPendingDeliveryIds(
-                  [scheduleId],
-                  NOTIFICATION_DELIVERY_DELIVERIES_PER_MESSAGE,
-                  options?.manualOnly,
-                  afterId,
-                  enqueuedBefore
-                );
-              if (candidateIds.length === 0) break;
-              // 投入済みとして記録できた行だけを積み、Cronが同じ行を二重投入しないようにする。
-              const deliveryIds =
-                await notificationDeliveryRepository.markDeliveriesEnqueued(
-                  candidateIds,
-                  nowIso,
-                  enqueuedBefore
-                );
-              afterId = candidateIds[candidateIds.length - 1];
-              if (deliveryIds.length === 0) break;
-              messages.push({ notificationScheduleIds: [], deliveryIds });
-              markedDeliveryIds.push(...deliveryIds);
-              queued = true;
-              if (
-                candidateIds.length <
-                NOTIFICATION_DELIVERY_DELIVERIES_PER_MESSAGE
-              )
-                break;
-            }
-            if (queued) result.queued_schedule_ids.push(scheduleId);
+            deliverableScheduleIds.push(scheduleId);
           } else {
             await failPendingDeliveriesWithoutToken(scheduleId, nowIso);
             if (
@@ -233,6 +191,90 @@ export function createNotificationDeliveryService(deps: {
           result.failed_schedule_ids.push(scheduleId);
         }
       }
+
+      // ② 送るものを通知をまたいで50件ずつ詰める。端数は次の通知の先頭で埋める。
+      // 投入済みの行を次のCronが拾わないよう、Queue遅延と再配信を吸収する猶予を持たせる。
+      const enqueuedBefore = new Date(
+        now.getTime() - NOTIFICATION_DELIVERY_ENQUEUE_STALE_SECONDS * 1000
+      ).toISOString();
+      const deliveryBuffer: number[] = [];
+      const enqueuedScheduleIds = new Set<number>();
+      const emitFullMessages = () => {
+        while (
+          deliveryBuffer.length >=
+            NOTIFICATION_DELIVERY_DELIVERIES_PER_MESSAGE &&
+          messages.length < NOTIFICATION_DELIVERY_MAX_MESSAGES_PER_CRON
+        ) {
+          messages.push({
+            notificationScheduleIds: [],
+            deliveryIds: deliveryBuffer.splice(
+              0,
+              NOTIFICATION_DELIVERY_DELIVERIES_PER_MESSAGE
+            ),
+          });
+        }
+      };
+
+      for (const scheduleId of deliverableScheduleIds) {
+        if (messages.length >= NOTIFICATION_DELIVERY_MAX_MESSAGES_PER_CRON)
+          break;
+        let afterId = 0;
+        let fetched = 0;
+        while (
+          fetched <
+            NOTIFICATION_DELIVERY_MAX_DELIVERIES_PER_SCHEDULE_PER_CRON &&
+          messages.length < NOTIFICATION_DELIVERY_MAX_MESSAGES_PER_CRON
+        ) {
+          try {
+            const candidateIds =
+              await notificationDeliveryRepository.findPendingDeliveryIds(
+                [scheduleId],
+                NOTIFICATION_DELIVERY_DELIVERIES_PER_MESSAGE,
+                options?.manualOnly,
+                afterId,
+                enqueuedBefore
+              );
+            if (candidateIds.length === 0) break;
+            // 投入済みとして記録できた行だけを積み、Cronが同じ行を二重投入しないようにする。
+            const deliveryIds =
+              await notificationDeliveryRepository.markDeliveriesEnqueued(
+                candidateIds,
+                nowIso,
+                enqueuedBefore
+              );
+            afterId = candidateIds[candidateIds.length - 1];
+            if (deliveryIds.length === 0) break;
+            deliveryBuffer.push(...deliveryIds);
+            markedDeliveryIds.push(...deliveryIds);
+            enqueuedScheduleIds.add(scheduleId);
+            fetched += deliveryIds.length;
+            emitFullMessages();
+            if (
+              candidateIds.length < NOTIFICATION_DELIVERY_DELIVERIES_PER_MESSAGE
+            )
+              break;
+          } catch (error) {
+            console.error(
+              '[NOTIFICATION_DELIVERY] Deliveryの投入準備に失敗しました',
+              {
+                scheduleId,
+                error: error instanceof Error ? error.message : String(error),
+              }
+            );
+            result.failed_schedule_ids.push(scheduleId);
+            break;
+          }
+        }
+      }
+
+      // 端数も投入する。ここで積まないと、記録だけが残り5分間送られない。
+      if (deliveryBuffer.length > 0) {
+        messages.push({
+          notificationScheduleIds: [],
+          deliveryIds: deliveryBuffer,
+        });
+      }
+      result.queued_schedule_ids = [...enqueuedScheduleIds];
 
       try {
         for (

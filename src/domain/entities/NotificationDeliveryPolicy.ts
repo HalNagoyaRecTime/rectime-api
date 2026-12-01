@@ -28,7 +28,7 @@ export const NOTIFICATION_PUSH_DELIVERY_CANDIDATE_LIMIT = 300;
  * 小さくするほど複数メッセージを並列処理できて送信は速くなるが、
  * Queueメッセージ数とWorker起動回数が増える。
  * 2,251人を1回のCronで積み切れるかは、下の
- * MAX_MESSAGES_PER_SCHEDULE_PER_CRON との組み合わせで決まる。
+ * NOTIFICATION_DELIVERY_MAX_DELIVERIES_PER_SCHEDULE_PER_CRON との組み合わせで決まる。
  */
 export const NOTIFICATION_DELIVERY_DELIVERIES_PER_MESSAGE = 50;
 
@@ -40,17 +40,16 @@ export const NOTIFICATION_DELIVERY_DELIVERIES_PER_MESSAGE = 50;
 export const NOTIFICATION_DELIVERY_MAX_CONCURRENT_FCM_REQUESTS = 25;
 
 /**
- * 1つのCronで、1スケジュールあたりに積むメッセージ数の上限。
- * 100メッセージ × 50件 = 5,000人までを1回のCronで投入できる。
- * 2,251人 ÷ 50件 = 46メッセージなので、通常の規模は1回で収まる。
- * 小さくすると上限で切れて次のCronまで待つため、送信開始が遅れる。
+ * 1つのCronで、1通知あたりに投入するDelivery数の上限。
+ * 100メッセージ × 50件 = 5,000人ぶんに相当する。
+ * メッセージは複数通知をまたぐため、メッセージ数ではなく配送数で数える。
  */
-export const NOTIFICATION_DELIVERY_MAX_MESSAGES_PER_SCHEDULE_PER_CRON = 100;
+export const NOTIFICATION_DELIVERY_MAX_DELIVERIES_PER_SCHEDULE_PER_CRON = 5000;
 
 /**
- * 1つのCronで積むメッセージ数の総上限。複数スケジュールが重なると
- * 残り枠を均等に配分するため、同時刻の予約が多いほど1件あたりは減る。
+ * 1つのCronで積むメッセージ数の総上限。
  * 500メッセージ × 50件 = 25,000人ぶん。超過分は次のCronで回収する。
+ * 上限に達したときは、記録済みの端数1メッセージだけ追加で積む。
  */
 export const NOTIFICATION_DELIVERY_MAX_MESSAGES_PER_CRON = 500;
 
