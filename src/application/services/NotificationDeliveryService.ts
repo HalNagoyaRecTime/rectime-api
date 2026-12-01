@@ -8,6 +8,11 @@ import {
   type NotificationDeliveryMessage,
   type NotificationDeliveryProcessingResult,
 } from '../../domain/entities/NotificationDelivery';
+import {
+  NOTIFICATION_DELIVERY_MAX_MESSAGES_PER_CRON,
+  NOTIFICATION_DELIVERY_MAX_MESSAGES_PER_SCHEDULE_PER_CRON,
+  NOTIFICATION_DELIVERY_QUEUE_DISPATCH_BATCH_SIZE,
+} from '../../domain/entities/NotificationDeliveryPolicy';
 import { createNotificationRetryService } from './NotificationRetryService';
 import type { INotificationRetryService } from './INotificationRetryService';
 import type { INotificationDeliveryRepository } from '../../domain/interfaces/repositories/INotificationDeliveryRepository';
@@ -18,15 +23,6 @@ import type { INotificationDeliveryService } from './INotificationDeliveryServic
 
 const TOKEN_REMOVED_BEFORE_DELIVERY_REASON =
   'Firebase token was removed before delivery';
-// 1通知あたり1回のCronで積むメッセージ上限。
-// 100メッセージ × 50件 = 5,000人までを1回のCronで投入できる。
-// 2,251人 ÷ 50件 = 46メッセージなので、通常の規模は1回で収まる。
-const MAX_MESSAGES_PER_SCHEDULE_PER_CRON = 100;
-// 複数通知を合わせた1回のCronのメッセージ上限。
-// 500メッセージ × 50件 = 25,000人ぶん。超過分は次のCronで回収する。
-const MAX_MESSAGES_PER_CRON = 500;
-// Delivery IDのペイロードが256KBのsendBatch上限に触れないよう分割する。
-const QUEUE_DISPATCH_BATCH_SIZE = 40;
 
 export function createNotificationDeliveryService(deps: {
   notificationRetryService?: INotificationRetryService;
@@ -176,9 +172,10 @@ export function createNotificationDeliveryService(deps: {
             // 順序付きIDカーソルで漏れ・重複のない分割メッセージを作成する。
             // CronのD1負荷を抑え、投入しきれない残件は次のCronで回収する。
             const available = Math.min(
-              MAX_MESSAGES_PER_SCHEDULE_PER_CRON,
+              NOTIFICATION_DELIVERY_MAX_MESSAGES_PER_SCHEDULE_PER_CRON,
               Math.floor(
-                (MAX_MESSAGES_PER_CRON - messages.length) /
+                (NOTIFICATION_DELIVERY_MAX_MESSAGES_PER_CRON -
+                  messages.length) /
                   (candidates.length - candidateIndex)
               )
             );
@@ -241,10 +238,13 @@ export function createNotificationDeliveryService(deps: {
         for (
           let offset = 0;
           offset < messages.length;
-          offset += QUEUE_DISPATCH_BATCH_SIZE
+          offset += NOTIFICATION_DELIVERY_QUEUE_DISPATCH_BATCH_SIZE
         ) {
           await notificationDeliveryQueue.enqueueMany(
-            messages.slice(offset, offset + QUEUE_DISPATCH_BATCH_SIZE)
+            messages.slice(
+              offset,
+              offset + NOTIFICATION_DELIVERY_QUEUE_DISPATCH_BATCH_SIZE
+            )
           );
         }
       } catch (error) {
