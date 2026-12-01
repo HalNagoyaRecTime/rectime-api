@@ -135,6 +135,117 @@ describe('Delivery IDによる並列Queue配送', () => {
     expect(h.enqueueMany).toHaveBeenCalledTimes(3);
   });
 
+  it('50件に満たない端数は、最後の1メッセージにまとめて投入する', async () => {
+    const h = createHarness(120);
+    await h.service.enqueueReadySchedules(NOW);
+    expect(h.messages.map(message => message.deliveryIds?.length)).toEqual([
+      50, 50, 20,
+    ]);
+  });
+
+  it('通知をまたいで50件ずつ詰め、1990人と510人を50メッセージにする', async () => {
+    const layout = [
+      { scheduleId: 1, count: 1990 },
+      { scheduleId: 2, count: 510 },
+    ];
+    const scheduleById = new Map<number, number>();
+    const pending = new Set<number>();
+    let nextId = 1;
+    for (const { scheduleId, count } of layout) {
+      for (let index = 0; index < count; index++) {
+        scheduleById.set(nextId, scheduleId);
+        pending.add(nextId);
+        nextId++;
+      }
+    }
+    const enqueuedAt = new Map<number, number>();
+    const messages: NotificationDeliveryMessage[] = [];
+    const repo = {
+      findReadySchedules: vi.fn(async () =>
+        layout.map(({ scheduleId }) => ({
+          notification_schedule_id: scheduleId,
+          send_status: 'sending' as const,
+        }))
+      ),
+      hasPendingDeliveries: vi.fn(async (scheduleId: number) =>
+        [...pending].some(id => scheduleById.get(id) === scheduleId)
+      ),
+      findPendingDeliveryIds: vi.fn(
+        async (
+          scheduleIds: number[],
+          limit: number,
+          _manualOnly?: boolean,
+          afterId = 0,
+          enqueuedBefore?: string
+        ) => {
+          const before = enqueuedBefore
+            ? Date.parse(enqueuedBefore)
+            : undefined;
+          return [...pending]
+            .filter(id => scheduleById.get(id) === scheduleIds[0])
+            .filter(id => id > afterId)
+            .filter(id => {
+              const at = enqueuedAt.get(id);
+              if (at === undefined) return true;
+              return before === undefined ? true : at <= before;
+            })
+            .slice(0, limit);
+        }
+      ),
+      markDeliveriesEnqueued: vi.fn(
+        async (ids: number[], now: string, enqueuedBefore: string) => {
+          const nowMs = Date.parse(now);
+          const before = Date.parse(enqueuedBefore);
+          return ids.filter(id => {
+            if (!pending.has(id)) return false;
+            const at = enqueuedAt.get(id);
+            if (at !== undefined && at > before) return false;
+            enqueuedAt.set(id, nowMs);
+            return true;
+          });
+        }
+      ),
+      clearEnqueuedDeliveries: vi.fn(async (ids: number[]) => {
+        for (const id of ids) enqueuedAt.delete(id);
+      }),
+      completeScheduleIfDone: vi.fn(async () => false),
+      markPendingDeliveriesWithoutTokenFailed: vi.fn(async () => 0),
+      claimPendingDeliveries: vi.fn(async () => []),
+    } as unknown as INotificationDeliveryRepository;
+    const service = createNotificationDeliveryService({
+      notificationDeliveryRepository: repo,
+      notificationRetryService: {
+        sendClaimedDeliveries: vi.fn(async () => []),
+      } as unknown as INotificationRetryService,
+      notificationDeliveryQueue: {
+        enqueueMany: vi.fn(async (batch: NotificationDeliveryMessage[]) => {
+          messages.push(...batch);
+        }),
+      },
+      firebaseTokenRepository: { deleteById: vi.fn() },
+      fcmService: { sendNotificationToToken: vi.fn() },
+    });
+
+    await service.enqueueReadySchedules(NOW);
+
+    expect(messages).toHaveLength(50);
+    expect(messages.every(message => message.deliveryIds?.length === 50)).toBe(
+      true
+    );
+    const ids = messages.flatMap(message => message.deliveryIds ?? []);
+    expect(ids).toHaveLength(2500);
+    expect(ids.filter(id => scheduleById.get(id) === 1)).toHaveLength(1990);
+    expect(ids.filter(id => scheduleById.get(id) === 2)).toHaveLength(510);
+    // 通知の境目をまたぐメッセージが1件だけできる。
+    const mixed = messages.filter(message => {
+      const schedules = new Set(
+        (message.deliveryIds ?? []).map(id => scheduleById.get(id))
+      );
+      return schedules.size > 1;
+    });
+    expect(mixed).toHaveLength(1);
+  });
+
   it('並列処理とメッセージ重複でも各Deliveryを一度だけclaimする', async () => {
     const h = createHarness(1000);
     await h.service.enqueueReadySchedules(NOW);
@@ -180,7 +291,7 @@ describe('Delivery IDによる並列Queue配送', () => {
     expect(h.sent.size).toBe(0);
   });
 
-  it('多数のScheduleが重なっても最初のScheduleが投入枠を独占しない', async () => {
+  it('多数のScheduleが重なっても全ScheduleのDeliveryを投入し、取りこぼさない', async () => {
     const h = createHarness(1000);
     vi.mocked(h.repo.findReadySchedules).mockResolvedValue(
       Array.from({ length: 100 }, (_, index) => ({
@@ -192,11 +303,11 @@ describe('Delivery IDによる並列Queue配送', () => {
       async (ids: number[]) => [ids[0]]
     );
     await h.service.enqueueReadySchedules(NOW);
-    expect(h.messages).toHaveLength(100);
-    expect(h.messages.map(message => message.deliveryIds?.[0])).toEqual(
-      Array.from({ length: 100 }, (_, index) => index + 1)
-    );
-    expect(h.enqueueMany).toHaveBeenCalledTimes(3);
+    // 各Schedule 1件ずつ、合計100件を50件ずつに詰めるため2メッセージになる。
+    expect(h.messages).toHaveLength(2);
+    const ids = h.messages.flatMap(message => message.deliveryIds ?? []);
+    expect(ids).toEqual(Array.from({ length: 100 }, (_, index) => index + 1));
+    expect(h.enqueueMany).toHaveBeenCalledOnce();
   });
 
   it('送信が終わらない間に走る2分目・3分目のCronは同じ行を積み直さない', async () => {
